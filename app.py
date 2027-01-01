@@ -117,7 +117,6 @@ def parse_runner_line(
     if not text:
         return None
 
-    # 1. Exact column mapping when the copied block included a table header row.
     if header_map and ("\t" in text or "|" in text):
         cells = [c.strip() for c in re.split(r"[\t|]+", text)]
         out: dict = {"horse_no": None, "draw": None, "nums": []}
@@ -147,7 +146,6 @@ def parse_runner_line(
     if re.match(r"^(no|horse|runner|#)\b", text, re.IGNORECASE):
         return None
 
-    # 2. Headerless fallback: strip age/sex, carried weight (49.0–65.5), jockey/trainer, and headgear.
     if "\t" in text or "|" in text:
         raw_parts = [p.strip() for p in re.split(r"[\t|]+", text) if p.strip()]
     else:
@@ -214,7 +212,6 @@ def parse_runner_line(
                 pending_label = None
                 continue
 
-            # Ignore typical flat carried weights formatted with a decimal (e.g. 58.0, 54.5, 60.0).
             if "." in tok and 49.0 <= val <= 65.5 and tok.endswith((".0", ".5")):
                 continue
 
@@ -301,3 +298,311 @@ def combine_raw_boxes(
         for col in ("horse", "horse_no", "draw"):
             new_col = f"{col}_new"
             if new_col in merged.columns:
+                merged[col] = merged[col].combine_first(merged[new_col])
+                merged = merged.drop(columns=[new_col])
+
+    merged["jurisdiction"] = jur.strip() or "SA"
+    merged["meeting"] = meeting.strip() or "Meeting"
+    merged["race_no"] = int(race_no)
+    return merged
+
+def min_max(series: pd.Series, higher_is_better: bool = True) -> pd.Series:
+    vals = pd.to_numeric(series, errors="coerce")
+    if vals.notna().sum() == 0:
+        return pd.Series(50.0, index=series.index)
+    lo, hi = vals.min(), vals.max()
+    if hi == lo:
+        return pd.Series(50.0, index=series.index)
+    scaled = (vals - lo) / (hi - lo) * 100.0
+    if not higher_is_better:
+        scaled = 100.0 - scaled
+    return scaled.fillna(50.0)
+
+
+def score_race(group: pd.DataFrame, w_fg: float, w_wf: float, w_cf: float, w_draw: float) -> pd.DataFrame:
+    g = group.copy()
+    g["fg_score"] = 0.6 * min_max(g["fg_mr"], True) + 0.4 * min_max(g["fg_lbh_avg"], False)
+    g["wf_score"] = 0.65 * min_max(g["wf_rating"], True) + 0.35 * min_max(g["wf_tip_rank"], False)
+    g["cf_score"] = 0.6 * min_max(g["cf_rating"], True) + 0.4 * min_max(g["cf_speed"], True)
+    g["draw_score"] = min_max(g["draw"], False)
+
+    total_w = max(w_fg + w_wf + w_cf + w_draw, 0.0001)
+    g["consensus"] = (
+        w_fg * g["fg_score"]
+        + w_wf * g["wf_score"]
+        + w_cf * g["cf_score"]
+        + w_draw * g["draw_score"]
+    ) / total_w
+
+    odds = pd.to_numeric(g["odds"], errors="coerce")
+    g["implied_pct"] = (100.0 / odds).where(odds > 0)
+    g = g.sort_values("consensus", ascending=False).reset_index(drop=True)
+    g["rank"] = g.index + 1
+    return g
+
+
+def race_points(finish_pos: int, field_size: int, win_sp: float) -> float:
+    if finish_pos <= 0:
+        return 0.0
+    pos = min(max(finish_pos, 1), field_size)
+    base = float(field_size - pos + 1)
+    return base + (win_sp if pos == 1 else 0.0)
+
+
+with st.sidebar:
+    st.header("Source Weights")
+    w_fg = st.slider("Formgrids (MR + LBH)", 0.0, 5.0, 1.5, 0.1)
+    w_wf = st.slider("Winning Form (Rating + Tip)", 0.0, 5.0, 1.5, 0.1)
+    w_cf = st.slider("Computaform (Rating + Speed)", 0.0, 5.0, 1.5, 0.1)
+    w_draw = st.slider("Low Draw Bonus", 0.0, 2.0, 0.3, 0.1)
+
+input_mode = st.radio(
+    "Card input",
+    ["Three raw boxes", "Paste CSV text", "Upload CSV file"],
+    horizontal=True,
+)
+raw_df = None
+
+if input_mode == "Three raw boxes":
+    m1, m2, m3 = st.columns([1, 2, 1])
+    jur = m1.selectbox("Region", ["SA", "HK", "UK"])
+    meeting = m2.text_input("Meeting", value="Turffontein")
+    race_no = m3.number_input("Race #", min_value=1, max_value=20, value=1, step=1)
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        fg_box = st.text_area(
+            "Formgrids (No, Horse, (Draw), MR, LBH)",
+            value=SAMPLE_FG,
+            height=170,
+        )
+    with c2:
+        wf_box = st.text_area(
+            "Winning Form (No, Horse, Rating, Tip, Odds)",
+            value=SAMPLE_WF,
+            height=170,
+        )
+    with c3:
+        cf_box = st.text_area(
+            "Computaform (No, Horse, Rating, Speed)",
+            value=SAMPLE_CF,
+            height=170,
+        )
+    raw_df = combine_raw_boxes(jur, meeting, int(race_no), fg_box, wf_box, cf_box)
+elif input_mode == "Paste CSV text":
+    pasted = st.text_area("Paste combined CSV rows", value=SAMPLE_CSV, height=190)
+    if pasted.strip():
+        raw_df = pd.read_csv(StringIO(pasted.strip()))
+else:
+    uploaded = st.file_uploader("Upload combined CSV", type=["csv"])
+    raw_df = pd.read_csv(uploaded) if uploaded else pd.read_csv(StringIO(SAMPLE_CSV))
+
+if raw_df is not None and not raw_df.empty:
+    for col in NUMERIC_COLS:
+        if col not in raw_df.columns:
+            raw_df[col] = pd.NA
+        raw_df[col] = pd.to_numeric(raw_df[col], errors="coerce")
+
+    scored_races = [
+        score_race(grp, w_fg, w_wf, w_cf, w_draw)
+        for _, grp in raw_df.groupby(["jurisdiction", "meeting", "race_no"], sort=True)
+    ]
+    results = pd.concat(scored_races, ignore_index=True)
+
+    st.subheader("Card Summary")
+    for (jur, mtg, rno), grp in results.groupby(["jurisdiction", "meeting", "race_no"], sort=True):
+        top1 = grp.iloc[0]
+        top2 = grp.iloc[1] if len(grp) > 1 else None
+        no1 = f"#{int(top1['horse_no'])} " if pd.notna(top1["horse_no"]) else ""
+        no2 = f"#{int(top2['horse_no'])} " if top2 is not None and pd.notna(top2["horse_no"]) else ""
+        backup = f" | Backup: {no2}{top2['horse']}" if top2 is not None else ""
+        st.markdown(
+            f"**{jur} · {mtg} R{int(rno)}** — Top Pick: **{no1}{top1['horse']}** "
+            f"({top1['consensus']:.1f}){backup}"
+        )
+
+        show_cols = [
+            "rank",
+            "horse_no",
+            "horse",
+            "draw",
+            "fg_score",
+            "wf_score",
+            "cf_score",
+            "consensus",
+            "odds",
+            "implied_pct",
+        ]
+        st.dataframe(
+            grp[show_cols].round(1),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    with st.expander("Check parsed runner merge"):
+        check_cols = [
+            "horse_no",
+            "horse",
+            "draw",
+            "fg_mr",
+            "fg_lbh_avg",
+            "wf_rating",
+            "wf_tip_rank",
+            "cf_rating",
+            "cf_speed",
+            "odds",
+        ]
+        st.dataframe(results[check_cols], use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.subheader("Multi-Race Points Simulator")
+    st.caption(
+        "Scores finishing position as (Field Size - Finish + 1), adds decimal SP bonus for winners, "
+        "and falls back to the tote favourite (lowest odds) on scratchings."
+    )
+
+    sim_c1, sim_c2 = st.columns([2, 1])
+    with sim_c1:
+        mixed_races = st.multiselect(
+            "Use Backup (#2) instead of Top Pick (#1) in selected races (Mixed strategy)",
+            options=[
+                f"{jur} · {mtg} R{int(rno)}"
+                for (jur, mtg, rno), _ in results.groupby(["jurisdiction", "meeting", "race_no"], sort=True)
+            ],
+        )
+    with sim_c2:
+        runs = st.slider("Monte Carlo card runs (for expected points)", 200, 3000, 1000, 200)
+
+    race_inputs = []
+    for (jur, mtg, rno), grp in results.groupby(["jurisdiction", "meeting", "race_no"], sort=True):
+        label = f"{jur} · {mtg} R{int(rno)}"
+        top1 = grp.iloc[0]
+        top2 = grp.iloc[1] if len(grp) > 1 else top1
+
+        odds_vals = pd.to_numeric(grp["odds"], errors="coerce")
+        fav_row = grp.loc[odds_vals.idxmin()] if odds_vals.notna().any() else top1
+        field_default = max(len(grp), 8)
+
+        with st.expander(f"{label} — #1 {top1['horse']} vs #2 {top2['horse']}", expanded=False):
+            r1, r2, r3, r4 = st.columns(4)
+            field_size = r1.number_input(
+                "Field size",
+                min_value=len(grp),
+                max_value=24,
+                value=field_default,
+                key=f"fs_{label}",
+            )
+            fin_1 = r2.number_input(
+                f"Actual finish: {top1['horse']} (0 = pending)",
+                min_value=0,
+                max_value=int(field_size),
+                value=0,
+                key=f"f1_{label}",
+            )
+            fin_2 = r3.number_input(
+                f"Actual finish: {top2['horse']} (0 = pending)",
+                min_value=0,
+                max_value=int(field_size),
+                value=0,
+                key=f"f2_{label}",
+            )
+            sp_override = r4.number_input(
+                "Winner SP (decimal)",
+                min_value=1.01,
+                max_value=200.0,
+                value=float(top1["odds"]) if pd.notna(top1["odds"]) and top1["odds"] > 1 else 3.5,
+                step=0.1,
+                key=f"sp_{label}",
+            )
+            scr_1 = st.checkbox(
+                f"Top Pick scratched (auto-replace with tote fav: {fav_row['horse']})",
+                key=f"scr_{label}",
+            )
+
+        race_inputs.append(
+            {
+                "label": label,
+                "grp": grp,
+                "top1": fav_row if scr_1 else top1,
+                "top2": top2,
+                "field_size": int(field_size),
+                "fin_1": int(fin_1),
+                "fin_2": int(fin_2),
+                "sp_override": float(sp_override),
+                "use_backup_in_mixed": label in mixed_races,
+            }
+        )
+
+    entered_rows = []
+    tot_top1 = tot_top2 = tot_mixed = 0.0
+    for item in race_inputs:
+        sp1 = float(item["top1"]["odds"]) if pd.notna(item["top1"]["odds"]) else item["sp_override"]
+        sp2 = float(item["top2"]["odds"]) if pd.notna(item["top2"]["odds"]) else item["sp_override"]
+        p1 = race_points(item["fin_1"], item["field_size"], sp1 if item["fin_1"] == 1 else item["sp_override"])
+        p2 = race_points(item["fin_2"], item["field_size"], sp2 if item["fin_2"] == 1 else item["sp_override"])
+        pm = p2 if item["use_backup_in_mixed"] else p1
+
+        tot_top1 += p1
+        tot_top2 += p2
+        tot_mixed += pm
+        entered_rows.append(
+            {
+                "Race": item["label"],
+                "Top Pick": item["top1"]["horse"],
+                "Top Pick Pts": round(p1, 2),
+                "Backup": item["top2"]["horse"],
+                "Backup Pts": round(p2, 2),
+                "Mixed Pick": "Backup" if item["use_backup_in_mixed"] else "Top Pick",
+                "Mixed Pts": round(pm, 2),
+            }
+        )
+
+    st.dataframe(pd.DataFrame(entered_rows), use_container_width=True, hide_index=True)
+
+    rng = np.random.default_rng(42)
+    sim_totals = {
+        "Top Pick (#1)": np.zeros(runs),
+        "Backup (#2)": np.zeros(runs),
+        "Mixed Card": np.zeros(runs),
+    }
+
+    for item in race_inputs:
+        grp = item["grp"]
+        fs = item["field_size"]
+        scores = grp["consensus"].fillna(50.0).to_numpy(dtype=float)
+        weights = np.exp((scores - scores.max()) / 12.0)
+        probs = weights / weights.sum()
+
+        idx1 = int(grp.index.get_loc(item["top1"].name))
+        idx2 = int(grp.index.get_loc(item["top2"].name))
+        sp1 = float(item["top1"]["odds"]) if pd.notna(item["top1"]["odds"]) else item["sp_override"]
+
+        sp2 = float(item["top2"]["odds"]) if pd.notna(item["top2"]["odds"]) else item["sp_override"]
+
+        for r in range(runs):
+            order = rng.choice(len(grp), size=len(grp), replace=False, p=probs)
+            pos1 = int(np.where(order == idx1)[0][0]) + 1
+            pos2 = int(np.where(order == idx2)[0][0]) + 1
+            pts1 = race_points(pos1, fs, sp1)
+            pts2 = race_points(pos2, fs, sp2)
+            sim_totals["Top Pick (#1)"][r] += pts1
+            sim_totals["Backup (#2)"][r] += pts2
+            sim_totals["Mixed Card"][r] += pts2 if item["use_backup_in_mixed"] else pts1
+
+    summary_df = pd.DataFrame(
+        [
+            {
+                "Strategy": name,
+                "Entered Pts": round(val, 2),
+                "Expected Pts": round(float(sim_totals[name].mean()), 1),
+                "90th Pct Upside": round(float(np.percentile(sim_totals[name], 90)), 1),
+            }
+            for name, val in [
+                ("Top Pick (#1)", tot_top1),
+                ("Backup (#2)", tot_top2),
+                ("Mixed Card", tot_mixed),
+            ]
+        ]
+    )
+    st.dataframe(summary_df, use_container_width=True, hide_index=True)
+
